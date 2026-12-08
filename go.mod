@@ -1,6 +1,6 @@
 module github.com/adaricorp/tc-cpumap
 
-go 1.26.11
+go 1.26.12
 
 tool github.com/cilium/ebpf/cmd/bpf2go
 
