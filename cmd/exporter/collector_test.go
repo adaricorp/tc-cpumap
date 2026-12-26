@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -45,7 +46,9 @@ func (m *testMap) read(fn addressFunc) error {
 }
 
 func testCollector(logger *slog.Logger, local, remote *testMap) *tcCpumapCollector {
-	collector := newTcCpumapCollector(logger, tc.TcHandleNames{"0x1:0x1065": "vlan101"}, nil)
+	collector := newTcCpumapCollector(
+		logger, tc.TcHandleNames{"0x1:0x1065": "vlan101"}, nil, familyAll, nil,
+	)
 	collector.readMap = func(path string, fn addressFunc) error {
 		if path == "/sys/fs/bpf/map_traffic_local" {
 			return local.read(fn)
@@ -121,7 +124,8 @@ func TestOutput(t *testing.T) {
 }
 
 // All rows of an address show the TC handle of its last packet, whatever CPU
-// counted it and whatever hardware address that CPU's counter has.
+// counted it and whatever hardware address that CPU's counter has. The rule is
+// the same with --device-traffic.
 func TestRowsShowNewestTcHandle(t *testing.T) {
 	const (
 		noClass  = uint32(0)
@@ -161,16 +165,49 @@ func TestRowsShowNewestTcHandle(t *testing.T) {
 			[]bpf.BpfHostCounter{counter(10, oldClass, testMacA), {}}, "0x1:0x1065",
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			got := gather(t, testCollector(
-				slog.New(slog.DiscardHandler),
-				&testMap{entries: []testEntry{entry("10.1.1.5", test.vals...)}}, &testMap{},
-			))
-			rows := strings.Count(got, `mac="`)
-			if rows == 0 || strings.Count(got, `",tc_handle="`+test.want+`"`) != rows {
-				t.Errorf("got:\n%s\nwant TC handle %s in all rows of the address", got, test.want)
+		for _, growth := range []*growthCounters{nil, newGrowthCounters(nil)} {
+			t.Run(fmt.Sprintf("%s, device traffic %t", name, growth != nil), func(t *testing.T) {
+				local := &testMap{entries: []testEntry{
+					entry("10.1.1.5", counter(1, oldClass, testMacA), counter(2, oldClass, testMacA)),
+				}}
+				collector := testCollector(slog.New(slog.DiscardHandler), local, &testMap{})
+				collector.growth = growth
+				gather(t, collector)
+
+				local.entries[0].vals = test.vals
+				got := gather(t, collector)
+				rows := strings.Count(got, `",tc_handle="`)
+				if rows == 0 || strings.Count(got, `",tc_handle="`+test.want+`"`) != rows {
+					t.Errorf("got:\n%s\nwant TC handle %s in all rows of the address", got, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestIPTrafficFamily(t *testing.T) {
+	local := &testMap{entries: []testEntry{
+		entry("10.1.1.5", bpf.BpfHostCounter{RxBytes: 100, LastSeen: 1}),
+		entry("2001:db8::5", bpf.BpfHostCounter{RxBytes: 100, LastSeen: 1}),
+	}}
+	for family, want := range map[string]string{
+		familyAll: "10.1.1.5 2001:db8::5", familyIPv4: "10.1.1.5", familyIPv6: "2001:db8::5",
+	} {
+		for _, growth := range []*growthCounters{nil, newGrowthCounters(nil)} {
+			collector := testCollector(slog.New(slog.DiscardHandler), local, &testMap{})
+			collector.ipTrafficFamily = family
+			collector.growth = growth
+
+			var got []string
+			for line := range strings.Lines(gather(t, collector)) {
+				if row, found := strings.CutPrefix(line, `tc_cpumap_ip_traffic_local_rx_bytes_total{ip="`); found {
+					got = append(got, row[:strings.Index(row, `"`)])
+				}
 			}
-		})
+			if strings.Join(got, " ") != want {
+				t.Errorf("%s, device traffic %t: got rows of %v, want %s", family, growth != nil, got, want)
+			}
+		}
 	}
 }
 
@@ -206,7 +243,7 @@ func TestFailedReadPrintsNoTotals(t *testing.T) {
 // map, so it is not read.
 func TestNoASNDatabase(t *testing.T) {
 	local := &testMap{entries: []testEntry{entry("10.1.1.5", bpf.BpfHostCounter{RxBytes: 5})}}
-	collector := newTcCpumapCollector(slog.New(slog.DiscardHandler), nil, nil)
+	collector := newTcCpumapCollector(slog.New(slog.DiscardHandler), nil, nil, familyAll, nil)
 	var read []string
 	collector.readMap = func(path string, fn addressFunc) error {
 		read = append(read, path)
