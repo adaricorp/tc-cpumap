@@ -1,12 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 
 	"github.com/IncSW/geoip2"
@@ -60,6 +61,15 @@ func (t traffic) plus(other traffic) traffic {
 	}
 }
 
+// newestTcHandle returns the TC handle that the last packet of an address had,
+// which is 0 if no prefix covered the address. A counter that was never used has
+// a LastSeen of 0.
+func newestTcHandle(vals []bpf.BpfHostCounter) uint32 {
+	return slices.MaxFunc(vals, func(a, b bpf.BpfHostCounter) int {
+		return cmp.Compare(a.LastSeen, b.LastSeen)
+	}).TcHandle
+}
+
 type tcCpumapCollector struct {
 	logger        *slog.Logger
 	tcHandleNames tc.TcHandleNames
@@ -101,19 +111,19 @@ func newTcCpumapCollector(
 
 	ipTrafficLocalRxBytes := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "ip_traffic_local", "rx_bytes_total"),
-		"Bytes received from local network hosts.",
+		"Bytes sent to local network hosts.",
 		ipTrafficLocalLabels,
 		nil,
 	)
 	ipTrafficLocalRxPackets := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "ip_traffic_local", "rx_packets_total"),
-		"Packets received from local network hosts.",
+		"Packets sent to local network hosts.",
 		ipTrafficLocalLabels,
 		nil,
 	)
 	ipTrafficLocalTxBytes := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "ip_traffic_local", "tx_bytes_total"),
-		"Bytes sent to local network hosts.",
+		"Bytes sent from local network hosts.",
 		ipTrafficLocalLabels,
 		nil,
 	)
@@ -126,19 +136,19 @@ func newTcCpumapCollector(
 
 	tcHandleTrafficLocalRxBytes := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "tc_handle_traffic_local", "rx_bytes_total"),
-		"Bytes received from local network hosts.",
+		"Bytes sent to local network hosts.",
 		tcHandleTrafficLabels,
 		nil,
 	)
 	tcHandleTrafficLocalRxPackets := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "tc_handle_traffic_local", "rx_packets_total"),
-		"Packets received from local network hosts.",
+		"Packets sent to local network hosts.",
 		tcHandleTrafficLabels,
 		nil,
 	)
 	tcHandleTrafficLocalTxBytes := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "tc_handle_traffic_local", "tx_bytes_total"),
-		"Bytes sent to local network hosts.",
+		"Bytes sent from local network hosts.",
 		tcHandleTrafficLabels,
 		nil,
 	)
@@ -151,19 +161,19 @@ func newTcCpumapCollector(
 
 	asTrafficRemoteRxBytes := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "as_traffic_remote", "rx_bytes_total"),
-		"Bytes received from remote autonomous systems.",
+		"Bytes sent to remote autonomous systems.",
 		ipTrafficRemoteLabels,
 		nil,
 	)
 	asTrafficRemoteRxPackets := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "as_traffic_remote", "rx_packets_total"),
-		"Packets received from remote autonomous systems.",
+		"Packets sent to remote autonomous systems.",
 		ipTrafficRemoteLabels,
 		nil,
 	)
 	asTrafficRemoteTxBytes := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "as_traffic_remote", "tx_bytes_total"),
-		"Bytes sent to remote autonomous systems.",
+		"Bytes sent from remote autonomous systems.",
 		ipTrafficRemoteLabels,
 		nil,
 	)
@@ -248,29 +258,21 @@ func (collector *tcCpumapCollector) collectLocalTraffic(ch chan<- prometheus.Met
 	tcHandleAggData := map[uint32]traffic{}
 
 	err := collector.readTraffic(localMap, func(key bpf.BpfIn6Addr, vals []bpf.BpfHostCounter) {
-		// Sort by last seen, because a row shows the TC handle of its first counter
-		sort.Slice(vals, func(a, b int) bool {
-			return vals[a].LastSeen < vals[b].LastSeen
-		})
-
 		hostAggData := map[hostKey]traffic{}
-		tcHandles := map[hostKey]uint32{}
 
 		for _, val := range vals {
 			host := hostKey{
 				ip:  key,
 				mac: val.Mac,
 			}
-			if _, exists := tcHandles[host]; !exists {
-				tcHandles[host] = val.TcHandle
-			}
 
 			hostAggData[host] = hostAggData[host].plus(countedBy(val))
 			tcHandleAggData[val.TcHandle] = tcHandleAggData[val.TcHandle].plus(countedBy(val))
 		}
 
+		handle := newestTcHandle(vals)
 		for host, stats := range hostAggData {
-			collector.sendIPTraffic(ch, host, tcHandles[host], stats)
+			collector.sendIPTraffic(ch, host, handle, stats)
 		}
 	})
 	if err != nil {
