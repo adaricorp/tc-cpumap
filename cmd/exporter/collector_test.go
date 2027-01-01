@@ -120,6 +120,60 @@ func TestOutput(t *testing.T) {
 	}
 }
 
+// All rows of an address show the TC handle of its last packet, whatever CPU
+// counted it and whatever hardware address that CPU's counter has.
+func TestRowsShowNewestTcHandle(t *testing.T) {
+	const (
+		noClass  = uint32(0)
+		oldClass = uint32(0x11065)
+		newClass = uint32(0x21065)
+	)
+	counter := func(lastSeen uint64, tcHandle uint32, mac uint64) bpf.BpfHostCounter {
+		return bpf.BpfHostCounter{TcHandle: tcHandle, Mac: mac, LastSeen: lastSeen}
+	}
+
+	for name, test := range map[string]struct {
+		vals []bpf.BpfHostCounter
+		want string
+	}{
+		"class changed": {
+			[]bpf.BpfHostCounter{counter(10, oldClass, testMacA), counter(20, newClass, testMacA)}, "0x2:0x1065",
+		},
+		"class changed, newest first": {
+			[]bpf.BpfHostCounter{counter(20, newClass, testMacA), counter(10, oldClass, testMacA)}, "0x2:0x1065",
+		},
+		"class changed, newest without a hardware address": {
+			[]bpf.BpfHostCounter{counter(10, oldClass, testMacA), counter(20, newClass, 0)}, "0x2:0x1065",
+		},
+		"prefix added": {
+			[]bpf.BpfHostCounter{counter(10, noClass, testMacA), counter(20, newClass, testMacA)}, "0x2:0x1065",
+		},
+		"prefix removed": {
+			[]bpf.BpfHostCounter{counter(10, oldClass, testMacA), counter(20, noClass, testMacA)}, "0x0:0x0",
+		},
+		"prefix removed, old class without a hardware address": {
+			[]bpf.BpfHostCounter{counter(10, oldClass, 0), counter(20, noClass, testMacA)}, "0x0:0x0",
+		},
+		"prefix removed, old class with a former hardware address": {
+			[]bpf.BpfHostCounter{counter(10, oldClass, testMacB), counter(20, noClass, testMacA)}, "0x0:0x0",
+		},
+		"CPU that never saw the address": {
+			[]bpf.BpfHostCounter{counter(10, oldClass, testMacA), {}}, "0x1:0x1065",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := gather(t, testCollector(
+				slog.New(slog.DiscardHandler),
+				&testMap{entries: []testEntry{entry("10.1.1.5", test.vals...)}}, &testMap{},
+			))
+			rows := strings.Count(got, `mac="`)
+			if rows == 0 || strings.Count(got, `",tc_handle="`+test.want+`"`) != rows {
+				t.Errorf("got:\n%s\nwant TC handle %s in all rows of the address", got, test.want)
+			}
+		})
+	}
+}
+
 func TestFailedReadPrintsNoTotals(t *testing.T) {
 	for message, err := range map[string]error{
 		"Error reading map": errors.New("test"),
