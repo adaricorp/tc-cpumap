@@ -1,0 +1,56 @@
+# HELP tc_cpumap_as_traffic_remote_rx_bytes_total Bytes received from remote autonomous systems.
+# TYPE tc_cpumap_as_traffic_remote_rx_bytes_total counter
+tc_cpumap_as_traffic_remote_rx_bytes_total{as_num="64500",as_org="Four"} 3
+tc_cpumap_as_traffic_remote_rx_bytes_total{as_num="64501",as_org="Six"} 0
+# HELP tc_cpumap_as_traffic_remote_rx_packets_total Packets received from remote autonomous systems.
+# TYPE tc_cpumap_as_traffic_remote_rx_packets_total counter
+tc_cpumap_as_traffic_remote_rx_packets_total{as_num="64500",as_org="Four"} 1
+tc_cpumap_as_traffic_remote_rx_packets_total{as_num="64501",as_org="Six"} 0
+# HELP tc_cpumap_as_traffic_remote_tx_bytes_total Bytes sent to remote autonomous systems.
+# TYPE tc_cpumap_as_traffic_remote_tx_bytes_total counter
+tc_cpumap_as_traffic_remote_tx_bytes_total{as_num="64500",as_org="Four"} 16
+tc_cpumap_as_traffic_remote_tx_bytes_total{as_num="64501",as_org="Six"} 7
+# HELP tc_cpumap_as_traffic_remote_tx_packets_total Packets sent from remote autonomous systems.
+# TYPE tc_cpumap_as_traffic_remote_tx_packets_total counter
+tc_cpumap_as_traffic_remote_tx_packets_total{as_num="64500",as_org="Four"} 3
+tc_cpumap_as_traffic_remote_tx_packets_total{as_num="64501",as_org="Six"} 2
+# HELP tc_cpumap_ip_traffic_local_rx_bytes_total Bytes received from local network hosts.
+# TYPE tc_cpumap_ip_traffic_local_rx_bytes_total counter
+tc_cpumap_ip_traffic_local_rx_bytes_total{ip="10.1.1.5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 7000
+tc_cpumap_ip_traffic_local_rx_bytes_total{ip="10.1.1.5",mac="02:00:00:00:00:01",tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 5
+tc_cpumap_ip_traffic_local_rx_bytes_total{ip="2001:db8::5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 0
+tc_cpumap_ip_traffic_local_rx_bytes_total{ip="2001:db8::5",mac="02:00:00:00:00:02",tc_handle="0x0:0x0",tc_handle_name=""} 61
+# HELP tc_cpumap_ip_traffic_local_rx_packets_total Packets received from local network hosts.
+# TYPE tc_cpumap_ip_traffic_local_rx_packets_total counter
+tc_cpumap_ip_traffic_local_rx_packets_total{ip="10.1.1.5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 7
+tc_cpumap_ip_traffic_local_rx_packets_total{ip="10.1.1.5",mac="02:00:00:00:00:01",tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 1
+tc_cpumap_ip_traffic_local_rx_packets_total{ip="2001:db8::5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 0
+tc_cpumap_ip_traffic_local_rx_packets_total{ip="2001:db8::5",mac="02:00:00:00:00:02",tc_handle="0x0:0x0",tc_handle_name=""} 3
+# HELP tc_cpumap_ip_traffic_local_tx_bytes_total Bytes sent to local network hosts.
+# TYPE tc_cpumap_ip_traffic_local_tx_bytes_total counter
+tc_cpumap_ip_traffic_local_tx_bytes_total{ip="10.1.1.5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 0
+tc_cpumap_ip_traffic_local_tx_bytes_total{ip="10.1.1.5",mac="02:00:00:00:00:01",tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 300
+tc_cpumap_ip_traffic_local_tx_bytes_total{ip="2001:db8::5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 0
+tc_cpumap_ip_traffic_local_tx_bytes_total{ip="2001:db8::5",mac="02:00:00:00:00:02",tc_handle="0x0:0x0",tc_handle_name=""} 40
+# HELP tc_cpumap_ip_traffic_local_tx_packets_total Packets sent from local network hosts.
+# TYPE tc_cpumap_ip_traffic_local_tx_packets_total counter
+tc_cpumap_ip_traffic_local_tx_packets_total{ip="10.1.1.5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 0
+tc_cpumap_ip_traffic_local_tx_packets_total{ip="10.1.1.5",mac="02:00:00:00:00:01",tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 3
+tc_cpumap_ip_traffic_local_tx_packets_total{ip="2001:db8::5",mac="00:00:00:00:00:00",tc_handle="0x0:0x0",tc_handle_name=""} 0
+tc_cpumap_ip_traffic_local_tx_packets_total{ip="2001:db8::5",mac="02:00:00:00:00:02",tc_handle="0x0:0x0",tc_handle_name=""} 4
+# HELP tc_cpumap_tc_handle_traffic_local_rx_bytes_total Bytes received from local network hosts.
+# TYPE tc_cpumap_tc_handle_traffic_local_rx_bytes_total counter
+tc_cpumap_tc_handle_traffic_local_rx_bytes_total{tc_handle="0x0:0x0",tc_handle_name=""} 60
+tc_cpumap_tc_handle_traffic_local_rx_bytes_total{tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 7006
+# HELP tc_cpumap_tc_handle_traffic_local_rx_packets_total Packets received from local network hosts.
+# TYPE tc_cpumap_tc_handle_traffic_local_rx_packets_total counter
+tc_cpumap_tc_handle_traffic_local_rx_packets_total{tc_handle="0x0:0x0",tc_handle_name=""} 2
+tc_cpumap_tc_handle_traffic_local_rx_packets_total{tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 9
+# HELP tc_cpumap_tc_handle_traffic_local_tx_bytes_total Bytes sent to local network hosts.
+# TYPE tc_cpumap_tc_handle_traffic_local_tx_bytes_total counter
+tc_cpumap_tc_handle_traffic_local_tx_bytes_total{tc_handle="0x0:0x0",tc_handle_name=""} 40
+tc_cpumap_tc_handle_traffic_local_tx_bytes_total{tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 300
+# HELP tc_cpumap_tc_handle_traffic_local_tx_packets_total Packets sent from local network hosts.
+# TYPE tc_cpumap_tc_handle_traffic_local_tx_packets_total counter
+tc_cpumap_tc_handle_traffic_local_tx_packets_total{tc_handle="0x0:0x0",tc_handle_name=""} 4
+tc_cpumap_tc_handle_traffic_local_tx_packets_total{tc_handle="0x1:0x1065",tc_handle_name="vlan101"} 3

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -12,13 +13,15 @@ import (
 	"github.com/adaricorp/tc-cpumap/bpf"
 	"github.com/adaricorp/tc-cpumap/mac"
 	"github.com/adaricorp/tc-cpumap/tc"
-	"github.com/cilium/ebpf"
 	"github.com/mitchellh/go-ps"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
 	namespace = "tc_cpumap"
+
+	localMap  = "map_traffic_local"
+	remoteMap = "map_traffic_remote"
 )
 
 type hostKey struct {
@@ -31,10 +34,38 @@ type asKey struct {
 	org string
 }
 
+// traffic is what one row of the traffic metrics counts.
+type traffic struct {
+	rxBytes   uint64
+	rxPackets uint64
+	txBytes   uint64
+	txPackets uint64
+}
+
+func countedBy(val bpf.BpfHostCounter) traffic {
+	return traffic{
+		rxBytes:   val.RxBytes,
+		rxPackets: val.RxPackets,
+		txBytes:   val.TxBytes,
+		txPackets: val.TxPackets,
+	}
+}
+
+func (t traffic) plus(other traffic) traffic {
+	return traffic{
+		rxBytes:   t.rxBytes + other.rxBytes,
+		rxPackets: t.rxPackets + other.rxPackets,
+		txBytes:   t.txBytes + other.txBytes,
+		txPackets: t.txPackets + other.txPackets,
+	}
+}
+
 type tcCpumapCollector struct {
 	logger        *slog.Logger
 	tcHandleNames tc.TcHandleNames
-	asnReader     *geoip2.ASNReader
+	// Returns the AS of an address, nil without an ASN database
+	lookupAs func(addr bpf.BpfIn6Addr) asKey
+	readMap  func(path string, fn addressFunc) error
 
 	up *prometheus.Desc
 
@@ -143,10 +174,18 @@ func newTcCpumapCollector(
 		nil,
 	)
 
+	var lookupAs func(bpf.BpfIn6Addr) asKey
+	if asnReader != nil {
+		lookupAs = func(addr bpf.BpfIn6Addr) asKey {
+			return asFromDatabase(asnReader, addr)
+		}
+	}
+
 	return &tcCpumapCollector{
 		logger:                        logger,
 		tcHandleNames:                 tcHandleNames,
-		asnReader:                     asnReader,
+		lookupAs:                      lookupAs,
+		readMap:                       readMap,
 		up:                            up,
 		ipTrafficLocalRxBytes:         ipTrafficLocalRxBytes,
 		ipTrafficLocalRxPackets:       ipTrafficLocalRxPackets,
@@ -181,253 +220,163 @@ func (collector *tcCpumapCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (collector *tcCpumapCollector) Collect(ch chan<- prometheus.Metric) {
-	collector.collectBpfMapMetrics(ch)
+	collector.collectLocalTraffic(ch)
+	// Remote traffic is only reported by AS
+	if collector.lookupAs != nil {
+		collector.collectRemoteTraffic(ch)
+	}
 	collector.collectProcessHealth(ch)
 }
 
-func (collector *tcCpumapCollector) collectBpfMapMetrics(ch chan<- prometheus.Metric) {
-	bpfMaps := []string{"map_traffic_local", "map_traffic_remote"}
+// readTraffic calls fn for each address in a traffic map, and logs the error if
+// that fails.
+func (collector *tcCpumapCollector) readTraffic(bpfMap string, fn addressFunc) error {
+	mapPath := path.Join(bpf.MapPinPath, bpfMap)
 
-	for _, bpfMap := range bpfMaps {
-		mapPath := path.Join(bpf.MapPinPath, bpfMap)
-		m, err := ebpf.LoadPinnedMap(
-			mapPath,
-			&ebpf.LoadPinOptions{
-				ReadOnly: true,
-			},
-		)
-		if err != nil {
-			collector.logger.Error(
-				"Error loading map",
-				"map", mapPath,
-				"error", err.Error(),
-			)
-			continue
+	err := collector.readMap(mapPath, fn)
+	if err != nil {
+		message := "Error reading map"
+		if errors.As(err, &loadError{}) {
+			message = "Error loading map"
+		}
+		collector.logger.Error(message, "map", mapPath, "error", err.Error())
+	}
+	return err
+}
+
+func (collector *tcCpumapCollector) collectLocalTraffic(ch chan<- prometheus.Metric) {
+	tcHandleAggData := map[uint32]traffic{}
+
+	err := collector.readTraffic(localMap, func(key bpf.BpfIn6Addr, vals []bpf.BpfHostCounter) {
+		// Sort by last seen, because a row shows the TC handle of its first counter
+		sort.Slice(vals, func(a, b int) bool {
+			return vals[a].LastSeen < vals[b].LastSeen
+		})
+
+		hostAggData := map[hostKey]traffic{}
+		tcHandles := map[hostKey]uint32{}
+
+		for _, val := range vals {
+			host := hostKey{
+				ip:  key,
+				mac: val.Mac,
+			}
+			if _, exists := tcHandles[host]; !exists {
+				tcHandles[host] = val.TcHandle
+			}
+
+			hostAggData[host] = hostAggData[host].plus(countedBy(val))
+			tcHandleAggData[val.TcHandle] = tcHandleAggData[val.TcHandle].plus(countedBy(val))
 		}
 
-		var (
-			key  bpf.BpfIn6Addr
-			vals []bpf.BpfHostCounter
-		)
-
-		asAggData := map[asKey]bpf.BpfHostCounter{}
-		tcHandleAggData := map[uint32]bpf.BpfHostCounter{}
-
-		iter := m.Iterate()
-		for iter.Next(&key, &vals) {
-			// Sort by last seen so TcHandle/LastSeen values that
-			// are stored in aggData are the most recent
-			sort.Slice(vals, func(a, b int) bool {
-				return vals[a].LastSeen < vals[b].LastSeen
-			})
-
-			switch bpfMap {
-			case "map_traffic_local":
-				hostAggData := map[hostKey]bpf.BpfHostCounter{}
-
-				for _, val := range vals {
-					host := hostKey{
-						ip:  key,
-						mac: val.Mac,
-					}
-
-					// Aggregate statistics by host
-					if stats, exists := hostAggData[host]; exists {
-						stats.TxBytes += val.TxBytes
-						stats.TxPackets += val.TxPackets
-						stats.RxBytes += val.RxBytes
-						stats.RxPackets += val.RxPackets
-						stats.LastSeen = val.LastSeen
-
-						hostAggData[host] = stats
-					} else {
-						hostAggData[host] = bpf.BpfHostCounter{
-							TxBytes:   val.TxBytes,
-							TxPackets: val.TxPackets,
-							RxBytes:   val.RxBytes,
-							RxPackets: val.RxPackets,
-							TcHandle:  val.TcHandle,
-							Mac:       val.Mac,
-							LastSeen:  val.LastSeen,
-						}
-					}
-
-					// Aggregate data by TC handle
-					stats := tcHandleAggData[val.TcHandle]
-					stats.TxBytes += val.TxBytes
-					stats.TxPackets += val.TxPackets
-					stats.RxBytes += val.RxBytes
-					stats.RxPackets += val.RxPackets
-					tcHandleAggData[val.TcHandle] = stats
-				}
-
-				for host, stats := range hostAggData {
-					ip := netip.AddrFrom16(host.ip.In6U.U6Addr8)
-					hwAddr := mac.MacAddress(host.mac)
-
-					tcHandleString := tc.TcHandleString(stats.TcHandle)
-
-					tcHandleName, exists := collector.tcHandleNames[tcHandleString]
-					if !exists {
-						tcHandleName = ""
-					}
-
-					labels := []string{
-						ip.Unmap().String(),
-						hwAddr.String(),
-						tcHandleString,
-						tcHandleName,
-					}
-
-					ch <- prometheus.MustNewConstMetric(
-						collector.ipTrafficLocalRxBytes,
-						prometheus.CounterValue,
-						float64(stats.RxBytes),
-						labels...,
-					)
-					ch <- prometheus.MustNewConstMetric(
-						collector.ipTrafficLocalRxPackets,
-						prometheus.CounterValue,
-						float64(stats.RxPackets),
-						labels...,
-					)
-					ch <- prometheus.MustNewConstMetric(
-						collector.ipTrafficLocalTxBytes,
-						prometheus.CounterValue,
-						float64(stats.TxBytes),
-						labels...,
-					)
-					ch <- prometheus.MustNewConstMetric(
-						collector.ipTrafficLocalTxPackets,
-						prometheus.CounterValue,
-						float64(stats.TxPackets),
-						labels...,
-					)
-				}
-			case "map_traffic_remote":
-				if collector.asnReader == nil {
-					continue
-				}
-
-				for _, val := range vals {
-					var as asKey
-
-					ip := netip.AddrFrom16(key.In6U.U6Addr8)
-					record, err := collector.asnReader.Lookup(net.IP(ip.Unmap().AsSlice()))
-					if err != nil {
-						as = asKey{
-							asn: "unknown",
-							org: "unknown",
-						}
-					} else {
-						as = asKey{
-							asn: strconv.Itoa(int(record.AutonomousSystemNumber)),
-							org: record.AutonomousSystemOrganization,
-						}
-					}
-
-					// Aggregate statistics by AS
-					if stats, exists := asAggData[as]; exists {
-						stats.TxBytes += val.TxBytes
-						stats.TxPackets += val.TxPackets
-						stats.RxBytes += val.RxBytes
-						stats.RxPackets += val.RxPackets
-						stats.LastSeen = val.LastSeen
-
-						asAggData[as] = stats
-					} else {
-						asAggData[as] = bpf.BpfHostCounter{
-							TxBytes:   val.TxBytes,
-							TxPackets: val.TxPackets,
-							RxBytes:   val.RxBytes,
-							RxPackets: val.RxPackets,
-							TcHandle:  val.TcHandle,
-							Mac:       val.Mac,
-							LastSeen:  val.LastSeen,
-						}
-					}
-				}
-			}
+		for host, stats := range hostAggData {
+			collector.sendIPTraffic(ch, host, tcHandles[host], stats)
 		}
+	})
+	if err != nil {
+		// The sum over part of a map would look like a counter reset
+		return
+	}
 
-		if iter.Err() != nil {
-			collector.logger.Error(
-				"Error reading map",
-				"map", mapPath,
-				"error", iter.Err(),
-			)
+	for handle, stats := range tcHandleAggData {
+		collector.sendTcHandleTraffic(ch, handle, stats)
+	}
+}
+
+func (collector *tcCpumapCollector) collectRemoteTraffic(ch chan<- prometheus.Metric) {
+	asAggData := map[asKey]traffic{}
+
+	err := collector.readTraffic(remoteMap, func(key bpf.BpfIn6Addr, vals []bpf.BpfHostCounter) {
+		as := collector.lookupAs(key)
+		for _, val := range vals {
+			asAggData[as] = asAggData[as].plus(countedBy(val))
 		}
+	})
+	if err != nil {
+		// The sum over part of a map would look like a counter reset
+		return
+	}
 
-		switch bpfMap {
-		case "map_traffic_local":
-			for handle, stats := range tcHandleAggData {
-				tcHandleString := tc.TcHandleString(handle)
+	for as, stats := range asAggData {
+		collector.sendAsTraffic(ch, as, stats)
+	}
+}
 
-				tcHandleName, exists := collector.tcHandleNames[tcHandleString]
-				if !exists {
-					tcHandleName = ""
-				}
-
-				ch <- prometheus.MustNewConstMetric(
-					collector.tcHandleTrafficLocalRxBytes,
-					prometheus.CounterValue,
-					float64(stats.RxBytes),
-					tcHandleString,
-					tcHandleName,
-				)
-				ch <- prometheus.MustNewConstMetric(
-					collector.tcHandleTrafficLocalRxPackets,
-					prometheus.CounterValue,
-					float64(stats.RxPackets),
-					tcHandleString,
-					tcHandleName,
-				)
-				ch <- prometheus.MustNewConstMetric(
-					collector.tcHandleTrafficLocalTxBytes,
-					prometheus.CounterValue,
-					float64(stats.TxBytes),
-					tcHandleString,
-					tcHandleName,
-				)
-				ch <- prometheus.MustNewConstMetric(
-					collector.tcHandleTrafficLocalTxPackets,
-					prometheus.CounterValue,
-					float64(stats.TxPackets),
-					tcHandleString,
-					tcHandleName,
-				)
-			}
-		case "map_traffic_remote":
-			for as, stats := range asAggData {
-				labels := []string{as.asn, as.org}
-
-				ch <- prometheus.MustNewConstMetric(
-					collector.asTrafficRemoteRxBytes,
-					prometheus.CounterValue,
-					float64(stats.RxBytes),
-					labels...,
-				)
-				ch <- prometheus.MustNewConstMetric(
-					collector.asTrafficRemoteRxPackets,
-					prometheus.CounterValue,
-					float64(stats.RxPackets),
-					labels...,
-				)
-				ch <- prometheus.MustNewConstMetric(
-					collector.asTrafficRemoteTxBytes,
-					prometheus.CounterValue,
-					float64(stats.TxBytes),
-					labels...,
-				)
-				ch <- prometheus.MustNewConstMetric(
-					collector.asTrafficRemoteTxPackets,
-					prometheus.CounterValue,
-					float64(stats.TxPackets),
-					labels...,
-				)
-			}
+func asFromDatabase(asnReader *geoip2.ASNReader, addr bpf.BpfIn6Addr) asKey {
+	ip := netip.AddrFrom16(addr.In6U.U6Addr8)
+	record, err := asnReader.Lookup(net.IP(ip.Unmap().AsSlice()))
+	if err != nil {
+		return asKey{
+			asn: "unknown",
+			org: "unknown",
 		}
 	}
+
+	return asKey{
+		asn: strconv.Itoa(int(record.AutonomousSystemNumber)),
+		org: record.AutonomousSystemOrganization,
+	}
+}
+
+func (collector *tcCpumapCollector) sendIPTraffic(
+	ch chan<- prometheus.Metric,
+	host hostKey,
+	handle uint32,
+	stats traffic,
+) {
+	tcHandleString := tc.TcHandleString(handle)
+	labels := []string{
+		netip.AddrFrom16(host.ip.In6U.U6Addr8).Unmap().String(),
+		mac.MacAddress(host.mac).String(),
+		tcHandleString,
+		collector.tcHandleNames[tcHandleString],
+	}
+
+	sendCounter(ch, collector.ipTrafficLocalRxBytes, stats.rxBytes, labels...)
+	sendCounter(ch, collector.ipTrafficLocalRxPackets, stats.rxPackets, labels...)
+	sendCounter(ch, collector.ipTrafficLocalTxBytes, stats.txBytes, labels...)
+	sendCounter(ch, collector.ipTrafficLocalTxPackets, stats.txPackets, labels...)
+}
+
+func (collector *tcCpumapCollector) sendTcHandleTraffic(
+	ch chan<- prometheus.Metric,
+	handle uint32,
+	stats traffic,
+) {
+	tcHandleString := tc.TcHandleString(handle)
+	labels := []string{tcHandleString, collector.tcHandleNames[tcHandleString]}
+
+	sendCounter(ch, collector.tcHandleTrafficLocalRxBytes, stats.rxBytes, labels...)
+	sendCounter(ch, collector.tcHandleTrafficLocalRxPackets, stats.rxPackets, labels...)
+	sendCounter(ch, collector.tcHandleTrafficLocalTxBytes, stats.txBytes, labels...)
+	sendCounter(ch, collector.tcHandleTrafficLocalTxPackets, stats.txPackets, labels...)
+}
+
+func (collector *tcCpumapCollector) sendAsTraffic(
+	ch chan<- prometheus.Metric,
+	as asKey,
+	stats traffic,
+) {
+	labels := []string{as.asn, as.org}
+
+	sendCounter(ch, collector.asTrafficRemoteRxBytes, stats.rxBytes, labels...)
+	sendCounter(ch, collector.asTrafficRemoteRxPackets, stats.rxPackets, labels...)
+	sendCounter(ch, collector.asTrafficRemoteTxBytes, stats.txBytes, labels...)
+	sendCounter(ch, collector.asTrafficRemoteTxPackets, stats.txPackets, labels...)
+}
+
+func sendCounter(
+	ch chan<- prometheus.Metric,
+	desc *prometheus.Desc,
+	count uint64,
+	labels ...string,
+) {
+	ch <- prometheus.MustNewConstMetric(
+		desc,
+		prometheus.CounterValue,
+		float64(count),
+		labels...,
+	)
 }
 
 func (collector *tcCpumapCollector) collectProcessHealth(ch chan<- prometheus.Metric) {

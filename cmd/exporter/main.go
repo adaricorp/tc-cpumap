@@ -40,7 +40,9 @@ func printVersion() {
 	os.Exit(0)
 }
 
-func init() {
+// Parse command line flags. In init() this would also read the command line of
+// the unit tests.
+func parseFlags() {
 	defaultLogLevel := "info"
 	logLevels := []string{defaultLogLevel}
 	for _, l := range promslog.LevelFlagOptions {
@@ -117,6 +119,8 @@ func init() {
 }
 
 func main() {
+	parseFlags()
+
 	webConfig := web.FlagConfig{
 		WebListenAddresses: listenAddr,
 		WebConfigFile:      webConfigFile,
