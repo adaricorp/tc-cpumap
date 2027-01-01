@@ -23,6 +23,10 @@ const (
 
 	localMap  = "map_traffic_local"
 	remoteMap = "map_traffic_remote"
+
+	familyAll  = "all"
+	familyIPv4 = "ipv4"
+	familyIPv6 = "ipv6"
 )
 
 type hostKey struct {
@@ -77,6 +81,11 @@ type tcCpumapCollector struct {
 	lookupAs func(addr bpf.BpfIn6Addr) asKey
 	readMap  func(path string, fn addressFunc) error
 
+	// Address family of the per address rows
+	ipTrafficFamily string
+	// Set with --device-traffic
+	growth *growthCounters
+
 	up *prometheus.Desc
 
 	ipTrafficLocalRxBytes         *prometheus.Desc
@@ -91,16 +100,24 @@ type tcCpumapCollector struct {
 	asTrafficRemoteRxPackets      *prometheus.Desc
 	asTrafficRemoteTxBytes        *prometheus.Desc
 	asTrafficRemoteTxPackets      *prometheus.Desc
+
+	deviceTrafficLocalRxBytes        *prometheus.Desc
+	deviceTrafficLocalTxBytes        *prometheus.Desc
+	deviceTrafficLocalHiddenRows     *prometheus.Desc
+	unknownDeviceTrafficLocalRxBytes *prometheus.Desc
 }
 
 func newTcCpumapCollector(
 	logger *slog.Logger,
 	tcHandleNames tc.TcHandleNames,
 	asnReader *geoip2.ASNReader,
+	ipTrafficFamily string,
+	growth *growthCounters,
 ) *tcCpumapCollector {
 	ipTrafficLocalLabels := []string{"ip", "mac", "tc_handle", "tc_handle_name"}
 	ipTrafficRemoteLabels := []string{"as_num", "as_org"}
 	tcHandleTrafficLabels := []string{"tc_handle", "tc_handle_name"}
+	deviceTrafficLabels := []string{"mac", "vid", "family"}
 
 	up := prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "", "up"),
@@ -184,6 +201,31 @@ func newTcCpumapCollector(
 		nil,
 	)
 
+	deviceTrafficLocalRxBytes := prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "device_traffic_local", "rx_bytes_total"),
+		"Bytes sent to a local device, over all its addresses of one family. vid is 0 if the VLAN is not known.",
+		deviceTrafficLabels,
+		nil,
+	)
+	deviceTrafficLocalTxBytes := prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "device_traffic_local", "tx_bytes_total"),
+		"Bytes sent from a local device, over all its addresses of one family. vid is 0 if the VLAN is not known.",
+		deviceTrafficLabels,
+		nil,
+	)
+	deviceTrafficLocalHiddenRows := prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "device_traffic_local", "hidden_rows"),
+		"Rows left out of each device traffic metric because of the exporter's limits.",
+		nil,
+		nil,
+	)
+	unknownDeviceTrafficLocalRxBytes := prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "unknown_device_traffic_local", "rx_bytes_total"),
+		"Bytes sent to local addresses that no device has sent from, so their device is not known.",
+		nil,
+		nil,
+	)
+
 	var lookupAs func(bpf.BpfIn6Addr) asKey
 	if asnReader != nil {
 		lookupAs = func(addr bpf.BpfIn6Addr) asKey {
@@ -196,6 +238,8 @@ func newTcCpumapCollector(
 		tcHandleNames:                 tcHandleNames,
 		lookupAs:                      lookupAs,
 		readMap:                       readMap,
+		ipTrafficFamily:               ipTrafficFamily,
+		growth:                        growth,
 		up:                            up,
 		ipTrafficLocalRxBytes:         ipTrafficLocalRxBytes,
 		ipTrafficLocalRxPackets:       ipTrafficLocalRxPackets,
@@ -209,6 +253,11 @@ func newTcCpumapCollector(
 		asTrafficRemoteRxPackets:      asTrafficRemoteRxPackets,
 		asTrafficRemoteTxBytes:        asTrafficRemoteTxBytes,
 		asTrafficRemoteTxPackets:      asTrafficRemoteTxPackets,
+
+		deviceTrafficLocalRxBytes:        deviceTrafficLocalRxBytes,
+		deviceTrafficLocalTxBytes:        deviceTrafficLocalTxBytes,
+		deviceTrafficLocalHiddenRows:     deviceTrafficLocalHiddenRows,
+		unknownDeviceTrafficLocalRxBytes: unknownDeviceTrafficLocalRxBytes,
 	}
 }
 
@@ -227,13 +276,26 @@ func (collector *tcCpumapCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- collector.asTrafficRemoteRxPackets
 	ch <- collector.asTrafficRemoteTxBytes
 	ch <- collector.asTrafficRemoteTxPackets
+	ch <- collector.deviceTrafficLocalRxBytes
+	ch <- collector.deviceTrafficLocalTxBytes
+	ch <- collector.deviceTrafficLocalHiddenRows
+	ch <- collector.unknownDeviceTrafficLocalRxBytes
 }
 
 func (collector *tcCpumapCollector) Collect(ch chan<- prometheus.Metric) {
-	collector.collectLocalTraffic(ch)
+	collectLocal, collectRemote := collector.collectLocalTraffic, collector.collectRemoteTraffic
+	if growth := collector.growth; growth != nil {
+		// Scrapes that overlap take turns
+		growth.mutex.Lock()
+		defer growth.mutex.Unlock()
+		growth.now = scrape{growth.now.number + 1, growth.clock()}
+		collectLocal, collectRemote = collector.collectLocalGrowth, collector.collectRemoteGrowth
+	}
+
+	collectLocal(ch)
 	// Remote traffic is only reported by AS
 	if collector.lookupAs != nil {
-		collector.collectRemoteTraffic(ch)
+		collectRemote(ch)
 	}
 	collector.collectProcessHealth(ch)
 }
@@ -270,6 +332,9 @@ func (collector *tcCpumapCollector) collectLocalTraffic(ch chan<- prometheus.Met
 			tcHandleAggData[val.TcHandle] = tcHandleAggData[val.TcHandle].plus(countedBy(val))
 		}
 
+		if !collector.printsAddress(key) {
+			return
+		}
 		handle := newestTcHandle(vals)
 		for host, stats := range hostAggData {
 			collector.sendIPTraffic(ch, host, handle, stats)
@@ -302,6 +367,21 @@ func (collector *tcCpumapCollector) collectRemoteTraffic(ch chan<- prometheus.Me
 	for as, stats := range asAggData {
 		collector.sendAsTraffic(ch, as, stats)
 	}
+}
+
+// addrFamily returns the family of an address in a traffic map, which has IPv4
+// addresses as IPv4-mapped IPv6 addresses.
+func addrFamily(addr bpf.BpfIn6Addr) string {
+	if netip.AddrFrom16(addr.In6U.U6Addr8).Is4In6() {
+		return familyIPv4
+	}
+	return familyIPv6
+}
+
+// printsAddress reports whether an address gets per address rows.
+func (collector *tcCpumapCollector) printsAddress(addr bpf.BpfIn6Addr) bool {
+	return collector.ipTrafficFamily == familyAll ||
+		collector.ipTrafficFamily == addrFamily(addr)
 }
 
 func asFromDatabase(asnReader *geoip2.ASNReader, addr bpf.BpfIn6Addr) asKey {
@@ -365,6 +445,21 @@ func (collector *tcCpumapCollector) sendAsTraffic(
 	sendCounter(ch, collector.asTrafficRemoteRxPackets, stats.rxPackets, labels...)
 	sendCounter(ch, collector.asTrafficRemoteTxBytes, stats.txBytes, labels...)
 	sendCounter(ch, collector.asTrafficRemoteTxPackets, stats.txPackets, labels...)
+}
+
+func (collector *tcCpumapCollector) sendDeviceTraffic(
+	ch chan<- prometheus.Metric,
+	device deviceKey,
+	stats traffic,
+) {
+	labels := []string{
+		mac.MacAddress(device.mac).String(),
+		strconv.Itoa(int(device.vlanID)),
+		device.family,
+	}
+
+	sendCounter(ch, collector.deviceTrafficLocalRxBytes, stats.rxBytes, labels...)
+	sendCounter(ch, collector.deviceTrafficLocalTxBytes, stats.txBytes, labels...)
 }
 
 func sendCounter(

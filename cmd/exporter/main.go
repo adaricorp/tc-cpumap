@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/IncSW/geoip2"
@@ -21,11 +23,14 @@ import (
 )
 
 var (
-	asnDBPath     *string
-	listenAddr    *[]string
-	metricsPath   *string
-	webConfigFile *string
-	logger        *slog.Logger
+	asnDBPath       *string
+	deviceTraffic   *bool
+	ipTrafficFamily *string
+	listenAddr      *[]string
+	metricsPath     *string
+	vlanClassOffset *uint64 // nil if not given
+	webConfigFile   *string
+	logger          *slog.Logger
 )
 
 // Print program usage
@@ -38,6 +43,28 @@ func printUsage(fs ff.Flags) {
 func printVersion() {
 	fmt.Printf("tc_cpumap_exporter v%s built on %s\n", version.Version, version.BuildDate)
 	os.Exit(0)
+}
+
+// parseVlanClassOffset returns the value of --vlan-class-offset, or nil if it was
+// not given.
+func parseVlanClassOffset(text string, deviceTraffic bool) (*uint64, error) {
+	if text == "" {
+		return nil, nil
+	}
+	if !deviceTraffic {
+		return nil, errors.New("--vlan-class-offset is only used with --device-traffic")
+	}
+	offset, err := strconv.ParseUint(text, 0, 64)
+	if err != nil {
+		return nil, fmt.Errorf("--vlan-class-offset: %w", err)
+	}
+	if offset >= uint64(tc.TC_H_MIN_MASK) {
+		return nil, fmt.Errorf(
+			"--vlan-class-offset must be below %d, the highest minor ID of a TC class",
+			tc.TC_H_MIN_MASK,
+		)
+	}
+	return &offset, nil
 }
 
 // Parse command line flags. In init() this would also read the command line of
@@ -89,10 +116,37 @@ func parseFlags() {
 		"",
 		"Path to GeoLite2-ASN.mmdb file (optional)",
 	)
+	deviceTraffic = fs.BoolLong(
+		"device-traffic",
+		"Print total traffic per device (MAC address), over all its addresses. The other traffic counters then also count from the first scrape, with one row per address and device, and do not step back when an address leaves the eBPF map. A row that the scrape before did not have, which after a restart is every row, keeps its starting value for 45 seconds and then catches up. So use rate() over several minutes, and scrape more often than every 45 seconds if more than one server reads the exporter.",
+	)
+	vlanClassOffsetText := fs.StringLong(
+		"vlan-class-offset",
+		"",
+		fmt.Sprintf(
+			"Number to subtract from the minor ID of a TC class to get the VLAN ID that --device-traffic prints. Can be 0. Without it, the VLAN ID is printed as 0, not known, and each device metric has at most %d rows instead of %d.",
+			maxDeviceRows/2, maxDeviceRows,
+		),
+	)
+	families := []string{familyAll, familyIPv4, familyIPv6} // the first is the default
+	ipTrafficFamily = fs.StringEnumLong(
+		"ip-traffic-family",
+		fmt.Sprintf(
+			"Address family to print per address traffic for. (valid options: %s)",
+			strings.Join(families, ", "),
+		),
+		families...,
+	)
 
 	err := ff.Parse(fs, os.Args[1:])
+	if err == nil {
+		vlanClassOffset, err = parseVlanClassOffset(*vlanClassOffsetText, *deviceTraffic)
+	}
 
 	if err != nil {
+		if !errors.Is(err, ff.ErrHelp) {
+			fmt.Fprintf(os.Stderr, "%v\n\n", err)
+		}
 		printUsage(fs)
 	}
 
@@ -152,7 +206,18 @@ func main() {
 	versionCollector := versioncollector.NewCollector("tc_cpumap")
 	prometheus.MustRegister(versionCollector)
 
-	tcCpumapCollector := newTcCpumapCollector(logger, tcHandleNames, asnReader)
+	var growth *growthCounters
+	if *deviceTraffic {
+		growth = newGrowthCounters(vlanClassOffset)
+	}
+
+	tcCpumapCollector := newTcCpumapCollector(
+		logger,
+		tcHandleNames,
+		asnReader,
+		*ipTrafficFamily,
+		growth,
+	)
 	prometheus.MustRegister(tcCpumapCollector)
 
 	http.Handle(*metricsPath, promhttp.Handler())
